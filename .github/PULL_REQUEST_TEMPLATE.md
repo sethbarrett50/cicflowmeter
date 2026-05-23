@@ -1,5 +1,5 @@
 ## Summary
-<!-- What does this change do? -->
+- 
 
 ## Changes
 - [ ] Fix
@@ -15,4 +15,3 @@
 - [ ] `make build`
 
 ## Notes
-<!-- Anything reviewers should know -->
