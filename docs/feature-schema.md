@@ -28,3 +28,9 @@ The corrected extractor is not bit-for-bit compatible with legacy versions. Pres
 | standard deviation and variance | Population statistics; variance has squared units. Empty samples return zero; singleton samples retain their observed value with zero variance. |
 
 This document describes current implementation semantics rather than asserting exact equivalence to the Java CICFlowMeter. Remaining feature definitions require independent acceptance tests. Store original and corrected outputs separately.
+
+## Offline packet accounting
+
+On final flush the extractor reports counts of packets seen, accepted TCP and UDP packets, excluded non-IPv4 packets, excluded IPv4 protocols, missing transport headers and emitted packets. For successful offline CSV extraction, seen equals accepted plus excluded, and emitted equals accepted. Live counts cover only packets delivered by the capture filter; they are not interface-wide counts.
+
+ICMP errors may quote a UDP header, but are not themselves UDP packets. A broad Wireshark display filter such as `ip && udp` can match these quoted headers. For the historical pilot, 300 such frames accounted for the entire difference between the broad filter and eligible UDP counts (15,959 vs 15,659). TCP counts were 5,443, and all 21,102 eligible packets were conserved. Three independent extractions at revision `8a25a40eba81f629b38c16d491e3c1a33c72314a` produced identical CSV SHA256 hashes. This validates packet conservation for that capture, not all feature definitions or capture formats.
