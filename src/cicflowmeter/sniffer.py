@@ -278,3 +278,9 @@ def run(config: CliConfig) -> None:
         _stop_periodic_gc(session)
         sniffer.join()
         session.flush_flows()
+
+
+if __name__ == '__main__':
+    from cicflowmeter.cli import main
+
+    raise SystemExit(main())
