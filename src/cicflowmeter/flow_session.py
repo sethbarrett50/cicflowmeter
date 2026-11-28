@@ -24,25 +24,20 @@ class FlowSession(DefaultSession):
         self.packets_count = 0
         self.output_writer = output_writer_factory(self.output_mode, self.output)
 
-        # NEW: lock protecting self.flows
-        self._lock = threading.Lock()
+        # Serialize flow updates, expiration, and output writes.
+        self._lock = threading.RLock()
 
         super(FlowSession, self).__init__(*args, **kwargs)
 
     def toPacketList(self):
-        # Sniffer finished all the packets it needed to sniff.
-        # It is not a good place for this, we need to somehow define a finish signal for AsyncSniffer
-        # Use the lock to avoid races with background GC (if any)
-        with self._lock:
-            self.garbage_collect(None)
-            # delete writer after flush
-            try:
-                del self.output_writer
-            except Exception:
-                pass
+        self.flush_flows()
         return super(FlowSession, self).toPacketList()
 
     def process(self, pkt: Packet):
+        with self._lock:
+            return self._process_locked(pkt)
+
+    def _process_locked(self, pkt: Packet):
         """
         Needed for use in scapy versions above 2.5 because of a breaking change in scapy.
         Functionality is same as on_packet_received, but returnvalues are added.
@@ -95,7 +90,7 @@ class FlowSession(DefaultSession):
                     with self._lock:
                         self.flows[(packet_flow_key, count)] = flow
                     break
-        elif 'F' in pkt.flags:
+        elif 'TCP' in pkt and 'F' in pkt['TCP'].flags:
             # FIN: add packet and early collect
             flow.add_packet(pkt, direction)
             # call garbage_collect with current time; protect with lock inside GC
@@ -112,43 +107,25 @@ class FlowSession(DefaultSession):
         return None
 
     def get_flows(self):
-        return self.flows.values()
+        with self._lock:
+            return tuple(self.flows.values())
 
     def garbage_collect(self, latest_time) -> None:
-        # TODO: Garbage Collection / Feature Extraction should have a separate thread
-        # Acquire lock while we iterate and delete flows
         with self._lock:
-            keys = list(self.flows.keys())
-        for k in keys:
-            # get flow without holding lock to minimize lock hold time
-            with self._lock:
-                flow = self.flows.get(k)
-            if not flow or (
-                latest_time is not None and latest_time - flow.latest_timestamp < EXPIRED_UPDATE and flow.duration < 90
-            ):
-                continue
-
-            # Write the flow out - writer may perform IO (do it outside the lock)
-            data = flow.get_data(self.fields)
-
-            # Now safely delete the entry under lock
-            with self._lock:
-                # re-check existence
-                if k in self.flows:
-                    del self.flows[k]
-
-            # Finally write to output (IO outside the lock)
-            self.output_writer.write(data)
-            self.logger.debug(f'Flow Collected! Remain Flows = {len(self.flows)}')
+            for key, flow in list(self.flows.items()):
+                if (
+                    latest_time is not None
+                    and latest_time - flow.latest_timestamp < EXPIRED_UPDATE
+                    and flow.duration < 90
+                ):
+                    continue
+                self.output_writer.write(flow.get_data(self.fields))
+                del self.flows[key]
+                self.logger.debug(f'Flow Collected! Remain Flows = {len(self.flows)}')
 
     def flush_flows(self):
-        # Write all remaining flows to output (for end of sniffing)
         with self._lock:
-            items = list(self.flows.values())
-            self.flows.clear()
-        for flow in items:
-            self.output_writer.write(flow.get_data(self.fields))
-        try:
+            if not hasattr(self, 'output_writer'):
+                return
+            self.garbage_collect(None)
             del self.output_writer
-        except Exception:
-            pass
