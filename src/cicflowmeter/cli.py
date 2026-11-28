@@ -3,13 +3,12 @@ from __future__ import annotations
 import argparse
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from pathlib import Path  # noqa: TC003 - Pydantic resolves this annotation at runtime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
-from sniffer import run
 
-if TYPE_CHECKING:
-    from pathlib import Path
+from cicflowmeter.sniffer import run
 
 OutputMode = Literal['csv', 'url']
 
@@ -181,7 +180,10 @@ def parse_args(argv: list[str] | None = None) -> CliConfig:
 def main() -> int:
     """Program entrypoint."""
     config = parse_args()
-    run(config)
+    try:
+        run(config)
+    except (OSError, ValueError) as exc:
+        build_parser().exit(1, f'Extraction failed: {exc}\n')
     return 0
 
 

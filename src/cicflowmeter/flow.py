@@ -29,11 +29,11 @@ class Flow:
         ) = get_packet_flow_key(packet, direction)
 
         # Initialize flow properties with the first packet
-        self.packets = [(packet, direction)]  # Add the first packet
+        self.packets = []
         self.flow_interarrival_time = []
         self.start_timestamp = packet.time
         self.latest_timestamp = packet.time  # Initialize latest_timestamp too
-        self.protocol = packet.proto
+        self.protocol = int(packet['IP'].proto)
 
         # Initialize window sizes
         self.init_window_size = {PacketDirection.FORWARD: 0, PacketDirection.REVERSE: 0}
@@ -43,7 +43,7 @@ class Flow:
 
         # Initialize active/idle tracking
         self.start_active = packet.time
-        self.last_active = 0
+        self.last_active = packet.time
         self.active = []
         self.idle = []
 
@@ -63,6 +63,7 @@ class Flow:
         self.backward_bulk_packet_count = 0
         self.backward_bulk_size = 0
         self.backward_bulk_size_tmp = 0
+        self.add_packet(packet, direction)
 
     def get_data(self, include_fields=None) -> dict:
         """This method obtains the values of the features extracted from each flow.
@@ -85,7 +86,8 @@ class Flow:
         flow_iat = get_statistics(self.flow_interarrival_time)
         forward_iat = get_statistics(packet_time.get_packet_iat(PacketDirection.FORWARD))
         backward_iat = get_statistics(packet_time.get_packet_iat(PacketDirection.REVERSE))
-        active_stat = get_statistics(self.active)
+        active_duration = self.last_active - self.start_active
+        active_stat = get_statistics([*self.active, active_duration] if active_duration > 0 else self.active)
         idle_stat = get_statistics(self.idle)
 
         data = {
@@ -176,7 +178,7 @@ class Flow:
         # Duplicated features
         data['fwd_seg_size_avg'] = data['fwd_pkt_len_mean']
         data['bwd_seg_size_avg'] = data['bwd_pkt_len_mean']
-        data['cwr_flag_count'] = data['fwd_urg_flags']
+        data['cwr_flag_count'] = flag_count.count('CWR')
         data['subflow_fwd_pkts'] = data['tot_fwd_pkts']
         data['subflow_bwd_pkts'] = data['tot_bwd_pkts']
         data['subflow_fwd_byts'] = data['totlen_fwd_pkts']
@@ -202,12 +204,10 @@ class Flow:
         if len(self.packets) > 1:
             self.flow_interarrival_time.append(packet.time - self.latest_timestamp)
 
-        # Update latest timestamp
-        self.latest_timestamp = max(packet.time, self.latest_timestamp)
-
-        # Update flow bulk and subflow stats
-        self.update_flow_bulk(packet, direction)
+        # Track activity using absolute packet timestamps before advancing the clock.
         self.update_subflow(packet)
+        self.latest_timestamp = max(packet.time, self.latest_timestamp)
+        self.update_flow_bulk(packet, direction)
 
         # Update initial window size if not already set for this direction
         if 'TCP' in packet and self.init_window_size[direction] == 0:
@@ -216,32 +216,21 @@ class Flow:
         # Note: start_timestamp and protocol are set in __init__
 
     def update_subflow(self, packet: Packet):
-        """Update subflow
-
-        Args:
-            packet: Packet to be parse as subflow
-
-        """
-        last_timestamp = self.latest_timestamp if self.latest_timestamp != 0 else packet.time
-        if (packet.time - last_timestamp) > constants.CLUMP_TIMEOUT:
-            self.update_active_idle(packet.time - last_timestamp)
+        """Update activity using the absolute packet timestamp."""
+        self.update_active_idle(packet.time)
 
     def update_active_idle(self, current_time):
-        """Adds a packet to the current list of packets.
-
-        Args:
-            packet: Packet to be update active time
-
-        """
-        if (current_time - self.last_active) > constants.ACTIVE_TIMEOUT:
-            duration = abs(self.last_active - self.start_active)
+        """Record completed active periods and intervening idle gaps in seconds."""
+        if current_time < self.last_active:
+            return
+        gap = current_time - self.last_active
+        if gap > constants.ACTIVE_TIMEOUT:
+            duration = self.last_active - self.start_active
             if duration > 0:
                 self.active.append(duration)
-            self.idle.append(current_time - self.last_active)
+            self.idle.append(gap)
             self.start_active = current_time
-            self.last_active = current_time
-        else:
-            self.last_active = current_time
+        self.last_active = current_time
 
     def update_flow_bulk(self, packet: Packet, direction: PacketDirection):
         """Update bulk flow

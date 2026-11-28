@@ -15,7 +15,7 @@ class FlagCount:
     def __init__(self, flow):
         self.flow = flow
 
-    def count(self, flag, packet_direction=None) -> bool:
+    def count(self, flag, packet_direction=None) -> int:
         """Count packets by direction.
 
         Returns:
@@ -28,7 +28,8 @@ class FlagCount:
         else:
             packets = (packet for packet, _ in self.flow.packets)
 
+        mask = {'FIN': 1, 'SYN': 2, 'RST': 4, 'PSH': 8, 'ACK': 16, 'URG': 32, 'ECE': 64, 'CWR': 128}[flag]
         for packet in packets:
-            if flag[0] in packet.sprintf('%TCP.flags%'):
+            if 'TCP' in packet and int(packet['TCP'].flags) & mask:
                 count += 1
         return count

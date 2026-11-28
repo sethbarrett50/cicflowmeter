@@ -28,6 +28,10 @@ uv sync
 source .venv/bin/activate
 ```
 
+### Feature definitions
+
+See [feature schema and reproducibility](docs/feature-schema.md) for units, supported protocols, timestamps and compatibility notes.
+
 ### Usage
 
 ```sh

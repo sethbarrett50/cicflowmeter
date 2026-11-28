@@ -1,5 +1,7 @@
 import threading
 
+from collections import Counter
+
 from scapy.packet import Packet
 from scapy.sessions import DefaultSession
 
@@ -22,129 +24,102 @@ class FlowSession(DefaultSession):
         self.output = output
         self.logger = get_logger(self.verbose)
         self.packets_count = 0
+        self.packet_accounting = Counter()
+        self.emitted_packets = 0
         self.output_writer = output_writer_factory(self.output_mode, self.output)
 
-        # NEW: lock protecting self.flows
-        self._lock = threading.Lock()
+        # Serialize flow updates, expiration, and output writes.
+        self._lock = threading.RLock()
 
         super(FlowSession, self).__init__(*args, **kwargs)
 
     def toPacketList(self):
-        # Sniffer finished all the packets it needed to sniff.
-        # It is not a good place for this, we need to somehow define a finish signal for AsyncSniffer
-        # Use the lock to avoid races with background GC (if any)
-        with self._lock:
-            self.garbage_collect(None)
-            # delete writer after flush
-            try:
-                del self.output_writer
-            except Exception:
-                pass
+        self.flush_flows()
         return super(FlowSession, self).toPacketList()
 
     def process(self, pkt: Packet):
-        """
-        Needed for use in scapy versions above 2.5 because of a breaking change in scapy.
-        Functionality is same as on_packet_received, but returnvalues are added.
-        """
-        self.logger.debug(f'Packet {self.packets_count}: {pkt}')
-        count = 0
-        direction = PacketDirection.FORWARD
+        with self._lock:
+            return self._process_locked(pkt)
 
-        if 'TCP' not in pkt and 'UDP' not in pkt:
-            return None  # Do not return the packet, prevents Scapy from printing
-
-        try:
-            packet_flow_key = get_packet_flow_key(pkt, direction)
-            # Acquire lock only while accessing self.flows
-            with self._lock:
-                flow = self.flows.get((packet_flow_key, count))
-        except Exception:
+    def _process_locked(self, pkt: Packet):
+        """Assign each supported packet exactly once to its bidirectional flow."""
+        self.packet_accounting['seen'] += 1
+        if 'IP' not in pkt:
+            self.packet_accounting['excluded_non_ipv4'] += 1
             return None
-
+        if pkt['IP'].proto not in (6, 17):
+            self.packet_accounting['excluded_ipv4_protocol'] += 1
+            return None
+        protocol = int(pkt['IP'].proto)
+        transport = 'TCP' if protocol == 6 else 'UDP'
+        if transport not in pkt:
+            self.packet_accounting['excluded_missing_transport'] += 1
+            return None
         self.packets_count += 1
-
-        # If there is no forward flow with a count of 0
+        direction = PacketDirection.FORWARD
+        forward_key = (*get_packet_flow_key(pkt, direction), protocol)
+        reverse_key = (*get_packet_flow_key(pkt, PacketDirection.REVERSE), protocol)
+        key = (forward_key, 0)
+        flow = self.flows.get(key)
         if flow is None:
-            # There might be one of it in reverse
+            key = (reverse_key, 0)
+            flow = self.flows.get(key)
             direction = PacketDirection.REVERSE
-            packet_flow_key = get_packet_flow_key(pkt, direction)
-            flow = self.flows.get((packet_flow_key, count))
+
+        if flow is not None and (
+            pkt.time - flow.latest_timestamp >= EXPIRED_UPDATE or pkt.time - flow.start_timestamp >= 120
+        ):
+            self._write_flow(flow)
+            del self.flows[key]
+            flow = None
 
         if flow is None:
-            # Create a new flow (we need to insert into dict under lock)
             direction = PacketDirection.FORWARD
             flow = Flow(pkt, direction)
-            packet_flow_key = get_packet_flow_key(pkt, direction)
-            with self._lock:
-                self.flows[(packet_flow_key, count)] = flow
-
-        elif (pkt.time - flow.latest_timestamp) > EXPIRED_UPDATE:
-            expired = EXPIRED_UPDATE
-            while (pkt.time - flow.latest_timestamp) > expired:
-                count += 1
-                expired += EXPIRED_UPDATE
-                with self._lock:
-                    flow = self.flows.get((packet_flow_key, count))
-
-                if flow is None:
-                    flow = Flow(pkt, direction)
-                    with self._lock:
-                        self.flows[(packet_flow_key, count)] = flow
-                    break
-        elif 'F' in pkt.flags:
-            # FIN: add packet and early collect
+            self.flows[(forward_key, 0)] = flow
+        else:
             flow.add_packet(pkt, direction)
-            # call garbage_collect with current time; protect with lock inside GC
+
+        self.packet_accounting[f'accepted_{protocol}'] += 1
+        if self.packets_count % PACKETS_PER_GC == 0:
             self.garbage_collect(pkt.time)
-            return None
-
-        flow.add_packet(pkt, direction)
-
-        # call garbage_collect only occasionally; the background GC thread will cover periodic execution
-        if self.packets_count % PACKETS_PER_GC == 0 or flow.duration > 120:
-            self.garbage_collect(pkt.time)
-
         return None
 
+    def _write_flow(self, flow: Flow) -> None:
+        self.output_writer.write(flow.get_data(self.fields))
+        self.emitted_packets += len(flow.packets)
+
     def get_flows(self):
-        return self.flows.values()
+        with self._lock:
+            return tuple(self.flows.values())
 
     def garbage_collect(self, latest_time) -> None:
-        # TODO: Garbage Collection / Feature Extraction should have a separate thread
-        # Acquire lock while we iterate and delete flows
         with self._lock:
-            keys = list(self.flows.keys())
-        for k in keys:
-            # get flow without holding lock to minimize lock hold time
-            with self._lock:
-                flow = self.flows.get(k)
-            if not flow or (
-                latest_time is not None and latest_time - flow.latest_timestamp < EXPIRED_UPDATE and flow.duration < 90
-            ):
-                continue
-
-            # Write the flow out - writer may perform IO (do it outside the lock)
-            data = flow.get_data(self.fields)
-
-            # Now safely delete the entry under lock
-            with self._lock:
-                # re-check existence
-                if k in self.flows:
-                    del self.flows[k]
-
-            # Finally write to output (IO outside the lock)
-            self.output_writer.write(data)
-            self.logger.debug(f'Flow Collected! Remain Flows = {len(self.flows)}')
+            for key, flow in list(self.flows.items()):
+                if (
+                    latest_time is not None
+                    and latest_time - flow.latest_timestamp < EXPIRED_UPDATE
+                    and latest_time - flow.start_timestamp < 120
+                ):
+                    continue
+                self._write_flow(flow)
+                del self.flows[key]
+                self.logger.debug(f'Flow Collected! Remain Flows = {len(self.flows)}')
 
     def flush_flows(self):
-        # Write all remaining flows to output (for end of sniffing)
         with self._lock:
-            items = list(self.flows.values())
-            self.flows.clear()
-        for flow in items:
-            self.output_writer.write(flow.get_data(self.fields))
-        try:
+            if not hasattr(self, 'output_writer'):
+                return
+            self.garbage_collect(None)
             del self.output_writer
-        except Exception:
-            pass
+            self.logger.warning(
+                'Packet accounting: seen=%d tcp=%d udp=%d non_ipv4=%d '
+                'unsupported_ipv4=%d missing_transport=%d emitted=%d',
+                self.packet_accounting['seen'],
+                self.packet_accounting['accepted_6'],
+                self.packet_accounting['accepted_17'],
+                self.packet_accounting['excluded_non_ipv4'],
+                self.packet_accounting['excluded_ipv4_protocol'],
+                self.packet_accounting['excluded_missing_transport'],
+                self.emitted_packets,
+            )

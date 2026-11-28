@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from scapy.sendrecv import AsyncSniffer
+from scapy.utils import PcapReader
 
 from cicflowmeter.flow_session import FlowSession
 
@@ -50,7 +51,7 @@ def _stop_periodic_gc(session: FlowSession) -> None:
         stop_event.set()
 
     if gc_thread is not None:
-        gc_thread.join(timeout=2.0)
+        gc_thread.join()
 
 
 def create_sniffer(
@@ -79,8 +80,6 @@ def create_sniffer(
         verbose=verbose,
     )
 
-    _start_periodic_gc(session, interval=GC_INTERVAL)
-
     if input_file:
         sniffer = AsyncSniffer(
             offline=input_file,
@@ -89,6 +88,7 @@ def create_sniffer(
             store=False,
         )
     else:
+        _start_periodic_gc(session, interval=GC_INTERVAL)
         sniffer = AsyncSniffer(
             iface=input_interface,
             filter='ip and (tcp or udp)',
@@ -99,77 +99,53 @@ def create_sniffer(
     return sniffer, session
 
 
+def _read_offline(path: Path, session: FlowSession) -> None:
+    """Read recorded packets directly; session enforces the supported protocol scope."""
+    with PcapReader(str(path)) as reader:
+        for packet in reader:
+            session.process(packet)
+
+
+def _extract_file(path: Path, output: str, mode: str, fields: list[str] | None, verbose: bool) -> None:
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    if mode == 'csv' and path.resolve() == Path(output).resolve():
+        raise ValueError('Input and output paths must differ')
+    session = FlowSession(output_mode=mode, output=output, fields=fields, verbose=verbose)
+    try:
+        _read_offline(path, session)
+    finally:
+        session.flush_flows()
+
+
+def _batch_paths(input_dir: str | Path, output_dir: str | Path) -> tuple[list[Path], Path]:
+    input_path = Path(input_dir)
+    if not input_path.is_dir():
+        raise NotADirectoryError(input_path)
+    files = sorted([*input_path.glob('*.pcap'), *input_path.glob('*.pcapng')])
+    if not files:
+        raise ValueError(f'No pcap files found in {input_path}')
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+    return files, output_path
+
+
 def process_directory_merged(
     input_dir: str | Path,
     output_dir: str | Path,
     fields: list[str] | None = None,
     verbose: bool = False,
 ) -> None:
-    """Process all pcap files in a directory and merge output into one CSV."""
-    input_path = Path(input_dir)
-    output_path = Path(output_dir)
-
-    if not input_path.exists():
-        print(f"Error: Input directory '{input_dir}' does not exist")
-        return
-
-    if not input_path.is_dir():
-        print(f"Error: Input path '{input_dir}' is not a directory")
-        return
-
-    if output_path.exists() and output_path.is_file():
-        print(f"Error: Output path '{output_dir}' already exists as a file.")
-        print('Please provide a directory path for batch processing.')
-        return
-
-    try:
-        output_path.mkdir(parents=True, exist_ok=True)
-    except Exception as exc:
-        print(f"Error: Could not create output directory '{output_dir}': {exc}")
-        return
-
-    pcap_files = list(input_path.glob('*.pcap')) + list(input_path.glob('*.pcapng'))
-
-    if not pcap_files:
-        print(f'Error: No pcap files found in {input_dir}')
-        return
-
+    """Combine independent per-file flows into one CSV without crossing session boundaries."""
+    files, output_path = _batch_paths(input_dir, output_dir)
     output_file = output_path / 'merged_output.csv'
-    print(f'Found {len(pcap_files)} pcap file(s) to process')
-    print(f'Merging all flows into: {output_file.name}')
-
-    session = FlowSession(
-        output_mode='csv',
-        output=str(output_file),
-        fields=fields,
-        verbose=verbose,
-    )
-
-    _start_periodic_gc(session, interval=GC_INTERVAL)
-
-    for idx, pcap_file in enumerate(pcap_files, start=1):
-        print(f'[{idx}/{len(pcap_files)}] Processing {pcap_file.name}...')
-
-        try:
-            sniffer = AsyncSniffer(
-                offline=str(pcap_file),
-                filter='ip and (tcp or udp)',
-                prn=session.process,
-                store=False,
-            )
-
-            sniffer.start()
-            sniffer.join()
-
-            print(f'[{idx}/{len(pcap_files)}] Completed {pcap_file.name}')
-        except Exception as exc:
-            print(f'Error processing {pcap_file.name}: {exc}')
-            continue
-
-    _stop_periodic_gc(session)
-    session.flush_flows()
-
-    print(f'\nAll done! Merged output saved to: {output_file}')
+    session = FlowSession(output_mode='csv', output=str(output_file), fields=fields, verbose=verbose)
+    try:
+        for path in files:
+            _read_offline(path, session)
+            session.garbage_collect(None)
+    finally:
+        session.flush_flows()
 
 
 def process_directory(
@@ -178,103 +154,43 @@ def process_directory(
     fields: list[str] | None = None,
     verbose: bool = False,
 ) -> None:
-    """Process all pcap files in a directory into per-file CSV outputs."""
-    input_path = Path(input_dir)
-    output_path = Path(output_dir)
-
-    if not input_path.exists():
-        print(f"Error: Input directory '{input_dir}' does not exist")
-        return
-
-    if not input_path.is_dir():
-        print(f"Error: Input path '{input_dir}' is not a directory")
-        return
-
-    if output_path.exists() and output_path.is_file():
-        print(f"Error: Output path '{output_dir}' already exists as a file.")
-        print('Please provide a directory path for batch processing.')
-        print('Example: cicflowmeter -d ./pcaps/ -c ./output_directory/')
-        return
-
-    try:
-        output_path.mkdir(parents=True, exist_ok=True)
-    except Exception as exc:
-        print(f"Error: Could not create output directory '{output_dir}': {exc}")
-        return
-
-    pcap_files = list(input_path.glob('*.pcap')) + list(input_path.glob('*.pcapng'))
-
-    if not pcap_files:
-        print(f'Error: No pcap files found in {input_dir}')
-        return
-
-    print(f'Found {len(pcap_files)} pcap file(s) to process')
-
-    for pcap_file in pcap_files:
-        output_file = output_path / f'{pcap_file.stem}.csv'
-        print(f'Processing {pcap_file.name} -> {output_file.name}')
-
-        try:
-            sniffer, session = create_sniffer(
-                input_file=str(pcap_file),
-                input_interface=None,
-                output_mode='csv',
-                output=str(output_file),
-                input_directory=None,
-                fields=fields,
-                verbose=verbose,
-            )
-
-            sniffer.start()
-            sniffer.join()
-
-            _stop_periodic_gc(session)
-            session.flush_flows()
-
-            print(f'Completed {pcap_file.name}')
-        except Exception as exc:
-            print(f'Error processing {pcap_file.name}: {exc}')
-            continue
-
-    print(f'\nAll done! Output files saved to: {output_dir}')
+    """Process independent capture files, failing if any extraction fails."""
+    files, output_path = _batch_paths(input_dir, output_dir)
+    if len({path.stem for path in files}) != len(files):
+        raise ValueError('Multiple capture files have the same output stem')
+    for path in files:
+        _extract_file(path, str(output_path / f'{path.stem}.csv'), 'csv', fields, verbose)
 
 
 def run(config: CliConfig) -> None:
     """Run the sniffer workflow from validated CLI configuration."""
     if config.input_directory is not None:
-        if config.merge:
-            process_directory_merged(
-                input_dir=config.input_directory,
-                output_dir=config.output,
-                fields=config.fields,
-                verbose=config.verbose,
-            )
-        else:
-            process_directory(
-                input_dir=config.input_directory,
-                output_dir=config.output,
-                fields=config.fields,
-                verbose=config.verbose,
-            )
+        process = process_directory_merged if config.merge else process_directory
+        process(config.input_directory, config.output, config.fields, config.verbose)
+        return
+    if config.input_file is not None:
+        _extract_file(Path(config.input_file), config.output, config.output_mode, config.fields, config.verbose)
         return
 
     sniffer, session = create_sniffer(
-        input_file=str(config.input_file) if config.input_file is not None else None,
+        input_file=None,
         input_interface=config.input_interface,
         output_mode=config.output_mode,
         output=config.output,
-        input_directory=None,
         fields=config.fields,
         verbose=config.verbose,
     )
-
-    sniffer.start()
-
     try:
+        sniffer.start()
         sniffer.join()
     except KeyboardInterrupt:
         sniffer.stop()
     finally:
         _stop_periodic_gc(session)
-        sniffer.join()
         session.flush_flows()
+
+
+if __name__ == '__main__':
+    from cicflowmeter.cli import main
+
+    raise SystemExit(main())
