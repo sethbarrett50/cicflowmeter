@@ -33,7 +33,7 @@ def get_statistics(alist: list):
     iat = dict()
     alist = [float(x) for x in alist]
 
-    if len(alist) > 1:
+    if alist:
         iat['total'] = sum(alist)
         iat['max'] = max(alist)
         iat['min'] = min(alist)
