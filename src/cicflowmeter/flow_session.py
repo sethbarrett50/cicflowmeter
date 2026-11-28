@@ -71,10 +71,12 @@ class FlowSession(DefaultSession):
             packet_flow_key = get_packet_flow_key(pkt, direction)
             flow = self.flows.get((packet_flow_key, count))
 
+        created = False
         if flow is None:
             # Create a new flow (we need to insert into dict under lock)
             direction = PacketDirection.FORWARD
             flow = Flow(pkt, direction)
+            created = True
             packet_flow_key = get_packet_flow_key(pkt, direction)
             with self._lock:
                 self.flows[(packet_flow_key, count)] = flow
@@ -89,6 +91,7 @@ class FlowSession(DefaultSession):
 
                 if flow is None:
                     flow = Flow(pkt, direction)
+                    created = True
                     with self._lock:
                         self.flows[(packet_flow_key, count)] = flow
                     break
@@ -99,7 +102,8 @@ class FlowSession(DefaultSession):
             self.garbage_collect(pkt.time)
             return None
 
-        flow.add_packet(pkt, direction)
+        if not created:
+            flow.add_packet(pkt, direction)
 
         # call garbage_collect only occasionally; the background GC thread will cover periodic execution
         if self.packets_count % PACKETS_PER_GC == 0 or flow.duration > 120:
