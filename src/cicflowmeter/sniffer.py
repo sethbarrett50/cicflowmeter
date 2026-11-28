@@ -50,7 +50,7 @@ def _stop_periodic_gc(session: FlowSession) -> None:
         stop_event.set()
 
     if gc_thread is not None:
-        gc_thread.join(timeout=2.0)
+        gc_thread.join()
 
 
 def create_sniffer(
@@ -79,8 +79,6 @@ def create_sniffer(
         verbose=verbose,
     )
 
-    _start_periodic_gc(session, interval=GC_INTERVAL)
-
     if input_file:
         sniffer = AsyncSniffer(
             offline=input_file,
@@ -89,6 +87,7 @@ def create_sniffer(
             store=False,
         )
     else:
+        _start_periodic_gc(session, interval=GC_INTERVAL)
         sniffer = AsyncSniffer(
             iface=input_interface,
             filter='ip and (tcp or udp)',
@@ -128,7 +127,7 @@ def process_directory_merged(
         print(f"Error: Could not create output directory '{output_dir}': {exc}")
         return
 
-    pcap_files = list(input_path.glob('*.pcap')) + list(input_path.glob('*.pcapng'))
+    pcap_files = sorted([*input_path.glob('*.pcap'), *input_path.glob('*.pcapng')])
 
     if not pcap_files:
         print(f'Error: No pcap files found in {input_dir}')
@@ -144,8 +143,6 @@ def process_directory_merged(
         fields=fields,
         verbose=verbose,
     )
-
-    _start_periodic_gc(session, interval=GC_INTERVAL)
 
     for idx, pcap_file in enumerate(pcap_files, start=1):
         print(f'[{idx}/{len(pcap_files)}] Processing {pcap_file.name}...')
@@ -202,7 +199,7 @@ def process_directory(
         print(f"Error: Could not create output directory '{output_dir}': {exc}")
         return
 
-    pcap_files = list(input_path.glob('*.pcap')) + list(input_path.glob('*.pcapng'))
+    pcap_files = sorted([*input_path.glob('*.pcap'), *input_path.glob('*.pcapng')])
 
     if not pcap_files:
         print(f'Error: No pcap files found in {input_dir}')
