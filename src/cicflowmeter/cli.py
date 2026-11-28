@@ -180,7 +180,10 @@ def parse_args(argv: list[str] | None = None) -> CliConfig:
 def main() -> int:
     """Program entrypoint."""
     config = parse_args()
-    run(config)
+    try:
+        run(config)
+    except (OSError, ValueError) as exc:
+        build_parser().exit(1, f'Extraction failed: {exc}\n')
     return 0
 
 
