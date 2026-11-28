@@ -33,7 +33,7 @@ class Flow:
         self.flow_interarrival_time = []
         self.start_timestamp = packet.time
         self.latest_timestamp = packet.time  # Initialize latest_timestamp too
-        self.protocol = packet.proto
+        self.protocol = int(packet['IP'].proto)
 
         # Initialize window sizes
         self.init_window_size = {PacketDirection.FORWARD: 0, PacketDirection.REVERSE: 0}
