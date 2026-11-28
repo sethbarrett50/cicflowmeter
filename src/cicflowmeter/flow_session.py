@@ -38,72 +38,40 @@ class FlowSession(DefaultSession):
             return self._process_locked(pkt)
 
     def _process_locked(self, pkt: Packet):
-        """
-        Needed for use in scapy versions above 2.5 because of a breaking change in scapy.
-        Functionality is same as on_packet_received, but returnvalues are added.
-        """
-        self.logger.debug(f'Packet {self.packets_count}: {pkt}')
-        count = 0
-        direction = PacketDirection.FORWARD
-
-        if 'TCP' not in pkt and 'UDP' not in pkt:
-            return None  # Do not return the packet, prevents Scapy from printing
-
-        try:
-            packet_flow_key = get_packet_flow_key(pkt, direction)
-            # Acquire lock only while accessing self.flows
-            with self._lock:
-                flow = self.flows.get((packet_flow_key, count))
-        except Exception:
+        """Assign each supported packet exactly once to its bidirectional flow."""
+        if 'IP' not in pkt or pkt['IP'].proto not in (6, 17):
             return None
-
+        protocol = int(pkt['IP'].proto)
+        transport = 'TCP' if protocol == 6 else 'UDP'
+        if transport not in pkt:
+            return None
         self.packets_count += 1
-
-        # If there is no forward flow with a count of 0
+        direction = PacketDirection.FORWARD
+        forward_key = (*get_packet_flow_key(pkt, direction), protocol)
+        reverse_key = (*get_packet_flow_key(pkt, PacketDirection.REVERSE), protocol)
+        key = (forward_key, 0)
+        flow = self.flows.get(key)
         if flow is None:
-            # There might be one of it in reverse
+            key = (reverse_key, 0)
+            flow = self.flows.get(key)
             direction = PacketDirection.REVERSE
-            packet_flow_key = get_packet_flow_key(pkt, direction)
-            flow = self.flows.get((packet_flow_key, count))
 
-        created = False
+        if flow is not None and (
+            pkt.time - flow.latest_timestamp >= EXPIRED_UPDATE or pkt.time - flow.start_timestamp >= 120
+        ):
+            self.output_writer.write(flow.get_data(self.fields))
+            del self.flows[key]
+            flow = None
+
         if flow is None:
-            # Create a new flow (we need to insert into dict under lock)
             direction = PacketDirection.FORWARD
             flow = Flow(pkt, direction)
-            created = True
-            packet_flow_key = get_packet_flow_key(pkt, direction)
-            with self._lock:
-                self.flows[(packet_flow_key, count)] = flow
-
-        elif (pkt.time - flow.latest_timestamp) > EXPIRED_UPDATE:
-            expired = EXPIRED_UPDATE
-            while (pkt.time - flow.latest_timestamp) > expired:
-                count += 1
-                expired += EXPIRED_UPDATE
-                with self._lock:
-                    flow = self.flows.get((packet_flow_key, count))
-
-                if flow is None:
-                    flow = Flow(pkt, direction)
-                    created = True
-                    with self._lock:
-                        self.flows[(packet_flow_key, count)] = flow
-                    break
-        elif 'TCP' in pkt and 'F' in pkt['TCP'].flags:
-            # FIN: add packet and early collect
-            flow.add_packet(pkt, direction)
-            # call garbage_collect with current time; protect with lock inside GC
-            self.garbage_collect(pkt.time)
-            return None
-
-        if not created:
+            self.flows[(forward_key, 0)] = flow
+        else:
             flow.add_packet(pkt, direction)
 
-        # call garbage_collect only occasionally; the background GC thread will cover periodic execution
-        if self.packets_count % PACKETS_PER_GC == 0 or flow.duration > 120:
+        if self.packets_count % PACKETS_PER_GC == 0:
             self.garbage_collect(pkt.time)
-
         return None
 
     def get_flows(self):
@@ -116,7 +84,7 @@ class FlowSession(DefaultSession):
                 if (
                     latest_time is not None
                     and latest_time - flow.latest_timestamp < EXPIRED_UPDATE
-                    and flow.duration < 90
+                    and latest_time - flow.start_timestamp < 120
                 ):
                     continue
                 self.output_writer.write(flow.get_data(self.fields))
