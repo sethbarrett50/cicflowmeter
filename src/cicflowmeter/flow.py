@@ -29,7 +29,7 @@ class Flow:
         ) = get_packet_flow_key(packet, direction)
 
         # Initialize flow properties with the first packet
-        self.packets = [(packet, direction)]  # Add the first packet
+        self.packets = []
         self.flow_interarrival_time = []
         self.start_timestamp = packet.time
         self.latest_timestamp = packet.time  # Initialize latest_timestamp too
@@ -63,6 +63,7 @@ class Flow:
         self.backward_bulk_packet_count = 0
         self.backward_bulk_size = 0
         self.backward_bulk_size_tmp = 0
+        self.add_packet(packet, direction)
 
     def get_data(self, include_fields=None) -> dict:
         """This method obtains the values of the features extracted from each flow.
