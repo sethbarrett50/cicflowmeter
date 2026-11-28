@@ -1,4 +1,5 @@
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import numpy
 
@@ -58,8 +59,10 @@ class PacketTime:
             String of Date and time.
 
         """
-        time = float(self.flow.packets[0][0].time)
-        return datetime.fromtimestamp(time).strftime('%Y-%m-%d %H:%M:%S')
+        timestamp = Decimal(str(self.flow.packets[0][0].time))
+        microseconds = int(timestamp * 1_000_000)
+        value = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=microseconds)
+        return value.isoformat(timespec='microseconds')
 
     def get_duration(self):
         """Calculates the duration of a network flow.
