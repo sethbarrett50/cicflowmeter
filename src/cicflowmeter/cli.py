@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import argparse
 
-from pathlib import Path
-
 from dataclasses import dataclass
+from pathlib import Path  # noqa: TC003 - Pydantic resolves this annotation at runtime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
 from cicflowmeter.sniffer import run
 
 OutputMode = Literal['csv', 'url']
